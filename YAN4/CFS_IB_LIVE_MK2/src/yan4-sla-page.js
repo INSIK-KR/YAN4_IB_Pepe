@@ -1020,8 +1020,8 @@
     });
     ws["!autofilter"] = { ref: "A1:P" + aoa.length };
     var wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "MISS 로그");
-    await slaMissSaveWorkbook(wb, "SLA MISS 로그 " + poFcCode() + " " + day + ".xlsx");
+    XLSX.utils.book_append_sheet(wb, ws, "MISS log");
+    await slaMissSaveWorkbook(wb, "SLA MISS log " + poFcCode() + " " + day + ".xlsx");
     return rows.length;
   }
 
@@ -14938,6 +14938,7 @@
       ".yna4-shell-page-sla-inner .yna4-sla-status{display:inline-flex;align-items:center;min-height:22px;padding:2px 8px;font-size:11px;line-height:1.2;border:1px solid #e2e8f0;border-radius:8px;background:#fff;color:#334155}" +
       ".yna4-shell-page-sla-inner button.yna4-sla-btn{font-family:Segoe UI,Malgun Gothic,sans-serif;font-size:11px;font-weight:600;line-height:1.15;color:#334155;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:4px 10px;min-height:24px;cursor:pointer;appearance:none;-webkit-appearance:none}" +
       ".yna4-shell-page-sla-inner button.yna4-sla-btn--primary{color:#fff;background:#4f46e5;border-color:#4338ca}" +
+      ".yna4-shell-page-sla-inner button.yna4-sla-btn--misslog{color:#fff;background:#dc2626;border-color:#b91c1c}" +
       ".yna4-shell-page-sla-inner button.yna4-sla-btn--toggle{min-width:96px}" +
       ".yna4-shell-page-sla-inner button.yna4-sla-btn--auto{min-width:118px;font-variant-numeric:tabular-nums;letter-spacing:-0.02em}" +
       ".yna4-shell-page-sla-inner button.yna4-sla-btn--toggle-on{color:#fff;background:#059669;border-color:#047857}" +
@@ -15102,8 +15103,8 @@
 
     var btnMissLog = document.createElement("button");
     btnMissLog.type = "button";
-    btnMissLog.className = "yna4-sla-btn";
-    btnMissLog.textContent = "MISS 로그";
+    btnMissLog.className = "yna4-sla-btn yna4-sla-btn--misslog";
+    btnMissLog.textContent = "MISS log";
     btnMissLog.title =
       "SLA 전체 조회 때마다 쌓인 MISS 건(TR 이관 · DR 직납)을 날짜(07:00 기준)별 엑셀로 받습니다. 최근 7일 보관.\n같은 건은 한 줄 · 처음/마지막 확인 시각 · 진열 시각(재고 이력)";
     var missMenu = null;
@@ -15118,11 +15119,11 @@
     function downloadMissDay(day) {
       closeMissMenu();
       btnMissLog.disabled = true;
-      btnMissLog.textContent = "MISS 로그…";
+      btnMissLog.textContent = "MISS log…";
       var doneMiss = function (msg) {
         btnMissLog.textContent = msg;
         setTimeout(function () {
-          btnMissLog.textContent = "MISS 로그";
+          btnMissLog.textContent = "MISS log";
           btnMissLog.disabled = false;
         }, 1800);
       };
@@ -15147,7 +15148,7 @@
       missMenu.className = "yna4-sla-misslog-menu";
       var title = document.createElement("div");
       title.className = "yna4-sla-misslog-menu-title";
-      title.textContent = "MISS 로그 받기 (최근 7일)";
+      title.textContent = "MISS log 받기 (최근 7일)";
       missMenu.appendChild(title);
       days.forEach(function (d, idx) {
         var it = document.createElement("button");
@@ -15165,6 +15166,9 @@
       missMenu.style.top = Math.round(r.bottom + 4) + "px";
       /* SLA 화면이 맨 위 층(dialog · popover)에 떠 있어서 그 안에 붙여야 보임 */
       (btnMissLog.closest("dialog, [popover], .yna4-shell-page-sla-inner") || document.body).appendChild(missMenu);
+      /* 오른쪽 끝 버튼이면 화면 안으로 */
+      var mw = missMenu.getBoundingClientRect().width;
+      if (r.left + mw > window.innerWidth - 8) missMenu.style.left = Math.max(8, Math.round(r.right - mw)) + "px";
       setTimeout(function () {
         document.addEventListener("mousedown", onMissMenuOutside, true);
       }, 0);

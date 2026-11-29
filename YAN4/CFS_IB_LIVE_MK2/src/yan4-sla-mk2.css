@@ -77,6 +77,16 @@
   background: #27272a !important;
 }
 
+.yna4-shell-page-sla-inner .yna4-sla-root button.yna4-sla-btn--misslog {
+  color: #fff !important;
+  background: #dc2626 !important;
+  border-color: #b91c1c !important;
+}
+
+.yna4-shell-page-sla-inner .yna4-sla-root button.yna4-sla-btn--misslog:hover:not(:disabled) {
+  background: #b91c1c !important;
+}
+
 .yna4-shell-page-sla-inner .yna4-sla-root button.yna4-sla-btn--toggle-on {
   color: #fff !important;
   background: #059669 !important;
