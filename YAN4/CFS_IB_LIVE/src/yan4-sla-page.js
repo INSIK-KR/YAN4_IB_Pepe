@@ -495,6 +495,25 @@
       return true;
     }
   }
+  function setGcInfoLookup(on, withToast) {
+    try {
+      localStorage.setItem(GC_INFO_LOOKUP_KEY, on ? "on" : "off");
+    } catch (eS) {}
+    syncGcInfoBadges();
+    if (withToast) {
+      gcInfoToast(
+        on
+          ? "GC 상품정보 개별 조회 ON\nSLA 파일에 없는 GC도 상품명을 받아옵니다."
+          : "GC 상품정보 개별 조회 OFF\nSLA 파일에 없는 GC는 상품명 없이 빠르게 조회합니다."
+      );
+    }
+  }
+  /** OFF일 때만 SLA 상단 줄에 「상품정보 OFF」 배지 */
+  function syncGcInfoBadges() {
+    var off = !gcInfoLookupOn();
+    var els = document.querySelectorAll(".yna4-sla-gcinfo-off");
+    for (var i = 0; i < els.length; i++) els[i].hidden = !off;
+  }
   function gcInfoToast(msg) {
     try {
       var d = document.createElement("div");
@@ -512,15 +531,7 @@
     function (ev) {
       if (!(ev.ctrlKey && ev.shiftKey && ev.altKey && (ev.code === "KeyG" || /^g$/i.test(ev.key)))) return;
       ev.preventDefault();
-      var next = !gcInfoLookupOn();
-      try {
-        localStorage.setItem(GC_INFO_LOOKUP_KEY, next ? "on" : "off");
-      } catch (eS) {}
-      gcInfoToast(
-        next
-          ? "GC 상품정보 개별 조회 ON\nSLA 파일에 없는 GC도 상품명을 받아옵니다."
-          : "GC 상품정보 개별 조회 OFF\nSLA 파일에 없는 GC는 상품명 없이 빠르게 조회합니다."
-      );
+      setGcInfoLookup(!gcInfoLookupOn(), true);
     },
     true
   );
@@ -14250,6 +14261,18 @@
     toolbar.appendChild(btnCapAll);
     toolbar.appendChild(btnStop);
     toolbar.appendChild(statusEl);
+
+    var gcInfoBadge = document.createElement("button");
+    gcInfoBadge.type = "button";
+    gcInfoBadge.className = "yna4-sla-gcinfo-off";
+    gcInfoBadge.textContent = "상품정보 OFF";
+    gcInfoBadge.title =
+      "SLA 파일에 없는 GC의 상품명 · 유닛 · 바코드를 따로 조회하지 않는 중입니다.\n(피벗 숫자는 같고, 그 GC는 상세 목록에 상품명이 비어 보입니다)\n누르면 다시 켭니다. 단축키 Ctrl+Shift+Alt+G";
+    gcInfoBadge.hidden = gcInfoLookupOn();
+    gcInfoBadge.addEventListener("click", function () {
+      setGcInfoLookup(true, true);
+    });
+    toolbar.appendChild(gcInfoBadge);
 
     var scroll = document.createElement("div");
     scroll.className = "yna4-sla-scroll";
