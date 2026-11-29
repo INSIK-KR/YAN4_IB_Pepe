@@ -178,8 +178,8 @@
     TOTE_STOW_ROW_KEYS.Frozen,
   ];
   var TOTE_AGING_HOURS = 24;
-  /** SLA 피벗: 마감 시각 기준 이 시간 이상 초과하면 시간대 열 → DAY 열(AGING과 동일 MM/DD) */
-  var SLA_PIVOT_DAY_BUCKET_HOURS = 1;
+  /** SLA 피벗: 마감 시각에서 1분이라도 지나면 시간대 열 → DAY 열(MISS, AGING과 동일 MM/DD) */
+  var SLA_PIVOT_MISS_AFTER_MS = 60000;
   var NETWORK_DELAY_MS = 100;
   var PAGING_PAGE_CAP = 8;
 
@@ -3803,14 +3803,14 @@
     if (isRocketMartRowMeta(rowMeta)) {
       return formatPivotDateCol(pivotAt);
     }
-    /* SLA 마감 후 1h+ 경과 → AGING처럼 DAY 열(MM/DD). 그 전은 시간대(MM/DD H) */
+    /* SLA 마감 후 1분+ 경과 → AGING처럼 DAY 열(MM/DD). 그 전은 시간대(MM/DD H) */
     var nowMs =
       queryAt instanceof Date && !isNaN(queryAt.getTime())
         ? queryAt.getTime()
         : typeof queryAt === "number" && isFinite(queryAt)
           ? queryAt
           : Date.now();
-    if (nowMs - pivotAt.getTime() >= SLA_PIVOT_DAY_BUCKET_HOURS * 3600000) {
+    if (nowMs - pivotAt.getTime() >= SLA_PIVOT_MISS_AFTER_MS) {
       return formatPivotDateCol(pivotAt);
     }
     return formatPivotTimeCol(pivotAt);
@@ -3876,7 +3876,7 @@
     return /^\d{2}\/\d{2}$/.test(String(colName || ""));
   }
 
-  /** 조회시각 기준 — SLA 마감 후 1h+ 경과 */
+  /** 조회시각 기준 — SLA 마감 후 1분+ 경과 */
   function isPastSlaPlusBucketHours(deadlineAt, queryAt) {
     if (!deadlineAt || !deadlineAt.getTime || isNaN(deadlineAt.getTime())) {
       return false;
@@ -3885,7 +3885,7 @@
       queryAt instanceof Date && !isNaN(queryAt.getTime())
         ? queryAt.getTime()
         : Date.now();
-    return nowMs - deadlineAt.getTime() >= SLA_PIVOT_DAY_BUCKET_HOURS * 3600000;
+    return nowMs - deadlineAt.getTime() >= SLA_PIVOT_MISS_AFTER_MS;
   }
 
   /** DAY 열(MM/DD) 폴백 — 해당일 23:59:59 를 마감 대리값으로 사용 */
@@ -3953,8 +3953,8 @@
 
   /**
    * SLA 초과 DAY 스타일 대상
-   * - 일반/직납: DAY 열 자체가 초과 1h+ 묶음
-   * - RocketMart / Tote AGING: 원래 DAY 열 → 마감 후 1h+ 인 건만
+   * - 일반/직납: DAY 열 자체가 초과 1분+ 묶음
+   * - RocketMart / Tote AGING: 원래 DAY 열 → 마감 후 1분+ 인 건만
    */
   var pivotOverdueStyleCtx = null;
 
@@ -4559,7 +4559,7 @@
             subLine.className =
               "yna4-sla-pivot-th-day-line yna4-sla-pivot-th-day-line--miss";
             subLine.textContent = "MISS";
-            thDay.title = "SLA 초과 1시간+ · DAY 집계 (MISS)";
+            thDay.title = "SLA 마감 지남 · DAY 집계 (MISS)";
           } else {
             subLine.className =
               "yna4-sla-pivot-th-day-line yna4-sla-pivot-th-day-line--aging";
@@ -4635,7 +4635,7 @@
             (dayMiss ? " yna4-sla-pivot-th-time--overdue" : "");
           if (dayMiss) {
             thTime.textContent = "MISS";
-            thTime.title = "SLA 초과 1시간+ · DAY 집계 (MISS)";
+            thTime.title = "SLA 마감 지남 · DAY 집계 (MISS)";
           } else {
             thTime.textContent = "Aging";
             thTime.title = "DAY 집계 (Aging · 미초과)";
@@ -10267,7 +10267,7 @@
         : typeof queryAt === "number" && isFinite(queryAt)
           ? queryAt
           : Date.now();
-    if (nowMs - slaAt.getTime() >= SLA_PIVOT_DAY_BUCKET_HOURS * 3600000) {
+    if (nowMs - slaAt.getTime() >= SLA_PIVOT_MISS_AFTER_MS) {
       return formatPivotDateCol(slaAt);
     }
     return formatPivotTimeCol(slaAt);
