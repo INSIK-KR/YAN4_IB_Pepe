@@ -486,6 +486,577 @@
   var toteSkuEnrichCache = Object.create(null);
   /** SharePoint SLA에 GC가 없을 때 inventory 재고조회로 채우는 상세 상품정보 */
   var inventoryGcFallbackCache = Object.create(null);
+  /* ───────── SLA MISS 로그 (TR 이관 · DR 직납만, RocketMart · AG 제외) ─────────
+   * 「SLA 전체」 조회가 끝날 때마다 그 시점 MISS 건을 하루치 로그에 쌓음 (같은 건은 한 줄로 합침)
+   *  - TR 같은 건: 토트(GC) + 상품바코드 / DR 같은 건: RCRT + SKU
+   *  - 다음 조회에서 사라지면 해소(진열) — 진열 시각은 WMS 재고조회(과거 인벤토리 포함) → 재고 이력에서 찾음
+   *  - 직전 조회엔 마감 전이었는데 이번 조회에 사라진 건 → 그 진열 시각으로 MISS 여부 판정
+   *  - 운영일 07:00 ~ 익일 06:59 기준 · 센터별 · 최근 7일만 보관
+   */
+  var SLA_MISS_LOG_PREFIX = "yan4.sla.missLog.";
+  var SLA_MISS_LOG_KEEP_DAYS = 7;
+  /** 직전 조회 목록(마감 전 건)은 이 시간 안에 마감인 것만 기억 */
+  var SLA_MISS_PREV_HORIZON_MS = 12 * 3600000;
+  var SLA_MISS_TR_ROW_LABEL = {
+    AMBIENT_ATS: "Ambient ATS",
+    AMBIENT_NON_ATS: "Ambient Non-ATS",
+    CHILLED_ATS: "Chilled ATS",
+    CHILLED_NON_ATS: "Chilled Non-ATS",
+    FROZEN: "Frozen",
+  };
+  var SLA_MISS_DR_ROW_LABEL = {
+    DIRECT_PENDING_AMBIENT: "Ambient",
+    DIRECT_PENDING_CHILLED: "Chilled",
+    DIRECT_PENDING_FROZEN: "Frozen",
+  };
+  /** 진열 시각 조회는 한 번에 하나씩 차례로 */
+  var slaMissJudgeChain = Promise.resolve();
+
+  function slaMissCenterId() {
+    var api = window.__CFS_CENTER__;
+    if (api && typeof api.activeId === "function") {
+      var id = String(api.activeId() || "").replace(/\D/g, "");
+      if (id) return id;
+    }
+    return "1007";
+  }
+
+  /** 운영일(07:00 시작) yyyy-mm-dd */
+  function slaMissWorkDay(ms) {
+    var d = new Date(ms - OPERATIONAL_DAY_START_HOUR * 3600000);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+  }
+
+  function slaMissLogKey(center, day) {
+    return SLA_MISS_LOG_PREFIX + center + "." + day;
+  }
+
+  function slaMissLoad(center, day) {
+    try {
+      var raw = localStorage.getItem(slaMissLogKey(center, day));
+      if (raw) {
+        var o = JSON.parse(raw);
+        if (o && o.entries) return o;
+      }
+    } catch (eL) {}
+    return { v: 1, center: center, day: day, lastQueryAt: 0, entries: {}, prev: null };
+  }
+
+  function slaMissSave(log) {
+    try {
+      localStorage.setItem(slaMissLogKey(log.center, log.day), JSON.stringify(log));
+    } catch (eS) {
+      /* 용량 초과 — 직전 목록을 빼고 다시 */
+      try {
+        var slim = Object.assign({}, log, { prev: null });
+        localStorage.setItem(slaMissLogKey(log.center, log.day), JSON.stringify(slim));
+      } catch (eS2) {
+        console.warn("[SLA MISS 로그] 저장 실패", eS2);
+      }
+    }
+  }
+
+  function slaMissPruneOld() {
+    try {
+      var cutoff = slaMissWorkDay(Date.now() - SLA_MISS_LOG_KEEP_DAYS * 86400000);
+      var drop = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (!k || k.indexOf(SLA_MISS_LOG_PREFIX) !== 0) continue;
+        var day = k.slice(k.lastIndexOf(".") + 1);
+        if (day < cutoff) drop.push(k);
+      }
+      drop.forEach(function (k) {
+        localStorage.removeItem(k);
+      });
+    } catch (eP) {}
+  }
+
+  /** 지금 조회 결과에서 TR · DR 건 목록 (마감 시각 있는 것만) */
+  function slaMissCollectItems(combined, queryMs) {
+    var out = Object.create(null);
+    var ctx = combined && combined.stats && combined.stats.drillCtx;
+    if (!ctx) return { items: out, hasTr: false, hasDr: false };
+    var xfer = ctx.transfer;
+    var direct = ctx.direct;
+    var qAt = new Date(queryMs);
+    var i, j, item, placed, label, lines, line, rowMeta, deadline, gc, bc, key, sla, qty;
+    if (xfer && xfer.allRows) {
+      for (i = 0; i < xfer.allRows.length; i++) {
+        item = xfer.allRows[i];
+        if (!item || item.statusLabel === "이동중") continue;
+        placed = resolvePivotPlacement(item, xfer.slaLookup, xfer.ctStorage, qAt);
+        if (!placed || !placed.rowMeta) continue;
+        if (placed.col === PIVOT_COL_ADHOC || placed.col === PIVOT_COL_MOVING || placed.col === PIVOT_COL_EMPTY) continue;
+        gc = normalizeGcKey(item.gc);
+        if (!gc) continue;
+        lines = buildDrillDetailLines([item], xfer.slaLookup);
+        for (j = 0; j < lines.length; j++) {
+          line = lines[j];
+          rowMeta = drillRowMetaForLine(line, xfer);
+          label = SLA_MISS_TR_ROW_LABEL[rowMeta && rowMeta.key];
+          if (!label) continue; /* RocketMart · 미분류 제외 */
+          deadline = drillSlaPivotAt(item, rowMeta);
+          if (!deadline || deadline === "이동중" || isNaN(deadline.getTime())) continue;
+          sla = line.sla;
+          bc = sla && sla.barcode ? String(sla.barcode) : "";
+          key = "TR|" + gc + "|" + (bc || "-");
+          qty = sla ? Number(sla.quantity) || 0 : Number(item.qty) || 0;
+          if (out[key]) {
+            out[key].qty += qty;
+            continue;
+          }
+          out[key] = {
+            kind: "TR",
+            row: label,
+            deadline: deadline.getTime(),
+            cart: gc,
+            ct: item.ct || "",
+            name: sla ? sla.unitDescription || "" : "",
+            barcode: bc,
+            sku: sla ? sla.skuId || "" : "",
+            qty: qty,
+          };
+        }
+      }
+    }
+    if (direct && direct.allRows) {
+      var lookup = lastShrinkSlaLookup;
+      var row, locs, k, rec, skuKey;
+      for (i = 0; i < direct.allRows.length; i++) {
+        row = direct.allRows[i];
+        if (!row || !row.skuSeq || row.source === "unload_pending_po") continue;
+        label = SLA_MISS_DR_ROW_LABEL[row.rowKey];
+        if (!label) continue;
+        if (!row.slaAt || isNaN(row.slaAt.getTime())) continue;
+        skuKey = normalizeDirectSkuJoinKey(row.skuSeq);
+        if (!skuKey) continue;
+        locs = lookup ? slaDirectLocEntriesForSku(lookup, row.skuSeq) : [];
+        if (!locs.length) {
+          qty = Number(row.topSkuGap) || Number(row.pivotQty) || 0;
+          if (qty <= 0) continue;
+          locs = [{ loc: "", qty: qty, skuId: "" }];
+        }
+        for (k = 0; k < locs.length; k++) {
+          if (!(Number(locs[k].qty) > 0)) continue;
+          rec = null;
+          if (lookup && lookup.bySkuId && locs[k].skuId) rec = lookup.bySkuId[locs[k].skuId] || null;
+          key = "DR|" + (locs[k].loc || "-") + "|" + skuKey;
+          if (out[key]) {
+            /* 같은 SKU 가 여러 하차 줄에 있어도 RCRT 유닛은 SKU 단위 — 한 번만, 마감은 이른 쪽 */
+            if (row.slaAt.getTime() < out[key].deadline) out[key].deadline = row.slaAt.getTime();
+            continue;
+          }
+          out[key] = {
+            kind: "DR",
+            row: label,
+            deadline: row.slaAt.getTime(),
+            cart: locs[k].loc || "",
+            ct: row.vendorName || "",
+            name: String(row.skuName || "").trim() || (rec ? rec.unitDescription || "" : ""),
+            barcode: rec && rec.barcode ? String(rec.barcode) : "",
+            sku: String(row.skuSeq),
+            qty: Number(locs[k].qty) || 0,
+          };
+        }
+      }
+    }
+    return { items: out, hasTr: !!(xfer && xfer.allRows), hasDr: !!(direct && direct.allRows) };
+  }
+
+  function slaMissIsMiss(deadlineMs, atMs) {
+    return atMs - deadlineMs >= SLA_PIVOT_MISS_AFTER_MS;
+  }
+
+  /** 「SLA 전체」 조회 끝 — 로그에 쌓기 (예시 데이터 · 같은 조회 다시 그리기는 안 함) */
+  function slaMissLogRecord(combined) {
+    if (!combined || combined.empty || !combined.stats) return;
+    var xfer = combined.stats.drillCtx && combined.stats.drillCtx.transfer;
+    var queryMs =
+      xfer && xfer.pivotQueryAt instanceof Date && !isNaN(xfer.pivotQueryAt.getTime())
+        ? xfer.pivotQueryAt.getTime()
+        : Date.now();
+    var center = slaMissCenterId();
+    var day = slaMissWorkDay(queryMs);
+    var log = slaMissLoad(center, day);
+    if (queryMs <= (log.lastQueryAt || 0)) return;
+    var got = slaMissCollectItems(combined, queryMs);
+    var cur = got.items;
+    var key, it, e;
+    var pending = [];
+    /* 1) 지금 MISS 인 건 */
+    for (key in cur) {
+      it = cur[key];
+      if (!slaMissIsMiss(it.deadline, queryMs)) continue;
+      e = log.entries[key];
+      if (!e) {
+        e = log.entries[key] = Object.assign({}, it, {
+          firstSeen: queryMs,
+          lastSeen: queryMs,
+          seen: 0,
+          judge: "조회 확인",
+        });
+      }
+      e.seen = (e.seen || 0) + 1;
+      e.lastSeen = queryMs;
+      e.qty = it.qty;
+      e.resolvedFrom = 0;
+      e.resolvedTo = 0;
+      e.stowAt = 0;
+      e.stowNote = "";
+    }
+    /* 2) MISS 로 보던 건이 사라짐 → 해소 (그 종류를 이번에 조회했을 때만) */
+    for (key in log.entries) {
+      e = log.entries[key];
+      if (e.resolvedTo || cur[key]) continue;
+      if (e.kind === "TR" ? !got.hasTr : !got.hasDr) continue;
+      e.resolvedFrom = e.lastSeen || e.resolvedFrom;
+      e.resolvedTo = queryMs;
+      pending.push(key);
+    }
+    /* 3) 직전엔 마감 전이었는데 이번에 사라지고 지금은 마감이 지남 → 판정 필요 */
+    var prev = log.prev;
+    if (prev && prev.items && prev.at < queryMs) {
+      for (key in prev.items) {
+        if (cur[key] || log.entries[key]) continue;
+        it = prev.items[key];
+        if (it.kind === "TR" ? !got.hasTr : !got.hasDr) continue;
+        if (!slaMissIsMiss(it.deadline, queryMs)) continue;
+        log.entries[key] = Object.assign({}, it, {
+          firstSeen: 0,
+          lastSeen: 0,
+          seen: 0,
+          judge: "판정 필요",
+          resolvedFrom: prev.at,
+          resolvedTo: queryMs,
+        });
+        pending.push(key);
+      }
+    }
+    /* 4) 다음 조회용 — 아직 마감 전인 건 */
+    var nextPrev = {};
+    for (key in cur) {
+      it = cur[key];
+      if (slaMissIsMiss(it.deadline, queryMs)) continue;
+      if (it.deadline - queryMs > SLA_MISS_PREV_HORIZON_MS) continue;
+      nextPrev[key] = it;
+    }
+    log.prev = { at: queryMs, items: nextPrev };
+    log.lastQueryAt = queryMs;
+    slaMissSave(log);
+    slaMissPruneOld();
+    if (pending.length) {
+      slaMissJudgeChain = slaMissJudgeChain.then(function () {
+        return slaMissJudgeByInventoryLog(center, day, pending);
+      });
+    }
+  }
+
+  function slaMissParseTs(v) {
+    var m = String(v || "").match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?/);
+    if (!m) return NaN;
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], m[7] ? +String(m[7] + "00").slice(0, 3) : 0).getTime();
+  }
+
+  var SLA_MISS_INV_LOG_SEARCH = "https://inventory.coupang.com/async/inventory/log/search";
+
+  /** 재고조회 — 로케이션(GC · RCRT) + 상품바코드, 과거 인벤토리 포함(availableInventory=false) */
+  function slaMissInventorySearchUrl(loc, barcode) {
+    var p = new URLSearchParams();
+    p.set("searched", "true");
+    p.set("locationType", "");
+    p.set("zone", "");
+    p.set("fromLocation", "");
+    p.set("toLocation", "");
+    p.set("locationBarcode", String(loc || "").trim());
+    p.set("skuId", "");
+    p.set("externalSkuId", "");
+    p.set("skuBarcode", String(barcode || "").trim());
+    p.set("lpnId", "");
+    p.set("inventoryId", "");
+    p.set("saleableChangeType", "");
+    p.set("availableInventory", "false");
+    p.set("page", "0");
+    p.set("pageSize", "20");
+    return INVENTORY_SEARCH + "?" + p.toString();
+  }
+
+  /** 그 로케이션 · 상품의 inventoryId 들 (최근 것부터) */
+  function slaMissParseInventoryIds(text, loc, barcode) {
+    var ids = [];
+    var j;
+    try {
+      j = JSON.parse(String(text || ""));
+    } catch (eJ) {
+      return ids;
+    }
+    var content = j && j.result && j.result.content;
+    if (!Array.isArray(content)) return ids;
+    var want = String(loc || "").trim().toUpperCase();
+    var bc = String(barcode || "").trim();
+    content.forEach(function (row) {
+      if (!row || row.inventoryId == null) return;
+      if (String(row.locationBarcode || "").trim().toUpperCase() !== want) return;
+      var dto = row.skuDto || {};
+      if (bc && String(dto.skuBarcode || "").trim() !== bc) return;
+      ids.push(String(row.inventoryId).replace(/\D/g, ""));
+    });
+    ids.sort(function (a, b) {
+      return a.length - b.length || (a < b ? 1 : a > b ? -1 : 0);
+    });
+    return ids.filter(function (v, i, a) {
+      return v && a.indexOf(v) === i;
+    });
+  }
+
+  function slaMissInventoryLogUrl(inventoryId, fromMs) {
+    var end = new Date();
+    var start = new Date(fromMs - 86400000);
+    var days = Math.max(1, Math.min(7, Math.ceil((end.getTime() - start.getTime()) / 86400000) + 1));
+    var ymd = function (d) {
+      return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+    };
+    var p = new URLSearchParams();
+    p.set("inventoryId", inventoryId);
+    p.set("searchStartAt", ymd(start));
+    p.set("searchEndAt", ymd(end));
+    p.set("rangeDays", String(days));
+    p.set("page", "0");
+    p.set("pageSize", "50");
+    return SLA_MISS_INV_LOG_SEARCH + "?" + p.toString();
+  }
+
+  function slaMissLogEntryMs(entry) {
+    var keys = ["createdAt", "updatedAt", "changeAt", "eventAt", "occurredAt", "transactionAt", "modifiedAt", "createdDate", "changeDate"];
+    for (var i = 0; i < keys.length; i++) {
+      var v = entry[keys[i]];
+      if (v == null || v === "") continue;
+      if (typeof v === "number" && isFinite(v)) return v < 1e12 ? v * 1000 : v;
+      var t = slaMissParseTs(v);
+      if (!isFinite(t)) t = Date.parse(String(v));
+      if (isFinite(t)) return t;
+    }
+    return NaN;
+  }
+
+  /** 재고 이력에서 [fromMs, toMs] 안 마지막 수량 감소(진열) 시각 */
+  function slaMissLastDropMs(text, fromMs, toMs) {
+    var j;
+    try {
+      j = JSON.parse(String(text || ""));
+    } catch (eJ) {
+      return 0;
+    }
+    var content = j && j.result && j.result.content;
+    if (!Array.isArray(content)) return 0;
+    var best = 0;
+    content.forEach(function (c) {
+      if (!c) return;
+      var cq = Number(c.changeQuantity);
+      if (!isFinite(cq) || cq >= 0) return;
+      var t = slaMissLogEntryMs(c);
+      if (!isFinite(t) || t < fromMs || t > toMs) return;
+      if (t > best) best = t;
+    });
+    return best;
+  }
+
+  /** 사라진 건만 — 재고조회(과거 포함)로 inventoryId → 재고 이력의 마지막 감소 시각 = 진열 시각 */
+  async function slaMissJudgeByInventoryLog(center, day, keys) {
+    var log = slaMissLoad(center, day);
+    var list = keys.filter(function (k) {
+      return log.entries[k];
+    });
+    var results = Object.create(null);
+    var loginNeeded = false;
+    var i, k, e, text, ids, n, from, to, t, got;
+    for (i = 0; i < list.length; i++) {
+      k = list[i];
+      e = log.entries[k];
+      if (!e.cart) {
+        results[k] = { note: "토트 · RCRT 정보 없음" };
+        continue;
+      }
+      if (loginNeeded) {
+        results[k] = { note: "재고조회 로그인 필요" };
+        continue;
+      }
+      from = (e.resolvedFrom || e.resolvedTo) - 5 * 60000;
+      to = e.resolvedTo + 5 * 60000;
+      try {
+        await sleep(NETWORK_DELAY_MS);
+        text = await inventoryGet(slaMissInventorySearchUrl(e.cart, e.barcode), {
+          referer: INVENTORY_LIST_BASE,
+          accept: "application/json, text/plain, */*",
+        });
+        if (/^\s*</.test(text)) {
+          loginNeeded = true;
+          results[k] = { note: "재고조회 로그인 필요" };
+          continue;
+        }
+        ids = slaMissParseInventoryIds(text, e.cart, e.barcode).slice(0, 3);
+        if (!ids.length) {
+          results[k] = { note: "재고조회에 없음" };
+          continue;
+        }
+        got = 0;
+        for (n = 0; n < ids.length; n++) {
+          await sleep(NETWORK_DELAY_MS);
+          text = await inventoryGet(slaMissInventoryLogUrl(ids[n], from), {
+            referer: "https://inventory.coupang.com/inventory/log/inventory/" + ids[n],
+            accept: "application/json, text/plain, */*",
+          });
+          t = slaMissLastDropMs(text, from, to);
+          if (t > got) got = t;
+        }
+        results[k] = got ? { stowAt: got } : { note: "재고 이력에 진열 기록 없음" };
+      } catch (eI) {
+        results[k] = { note: "재고조회 실패" };
+      }
+    }
+    var lg = slaMissLoad(center, day);
+    keys.forEach(function (key) {
+      var en = lg.entries[key];
+      var r = results[key] || { note: "재고조회 안 함" };
+      if (!en) return;
+      if (r.stowAt) {
+        en.stowAt = r.stowAt;
+        en.stowNote = "";
+        if (en.judge === "판정 필요") {
+          if (slaMissIsMiss(en.deadline, r.stowAt)) en.judge = "진열 시각 판정";
+          else delete lg.entries[key]; /* 마감 전에 진열 — MISS 아님 */
+        }
+        return;
+      }
+      if (en.judge === "판정 필요") en.judge = "판정 불가";
+      en.stowNote = r.note;
+    });
+    slaMissSave(lg);
+  }
+
+  function slaMissFmt(ms) {
+    if (!ms) return "";
+    var d = new Date(ms);
+    return pad2(d.getMonth() + 1) + "/" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+
+  function slaMissSaveWorkbook(wb, filename) {
+    if (
+      !window.__YAN4_DESKTOP_SHELL__ ||
+      typeof chrome === "undefined" ||
+      !chrome.runtime ||
+      typeof chrome.runtime.sendMessage !== "function"
+    ) {
+      XLSX.writeFile(wb, filename);
+      return Promise.resolve(filename);
+    }
+    var b64 = XLSX.write(wb, { bookType: "xlsx", type: "base64" });
+    return new Promise(function (resolve, reject) {
+      chrome.runtime.sendMessage(
+        { type: "yan4SaveToDownloads", filename: filename, base64: b64 },
+        function (resp) {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message || "저장 실패"));
+            return;
+          }
+          if (resp && resp.ok) {
+            resolve(resp.filename || filename);
+            return;
+          }
+          reject(new Error((resp && resp.error) || "저장 실패"));
+        }
+      );
+    });
+  }
+
+  /** 오늘(운영일) MISS 로그 엑셀 — 행 수 반환, 없으면 0 */
+  async function slaMissDownload(dayOpt) {
+    var center = slaMissCenterId();
+    var day = dayOpt || slaMissWorkDay(Date.now());
+    var log = slaMissLoad(center, day);
+    var rows = Object.keys(log.entries).map(function (k) {
+      return log.entries[k];
+    });
+    if (!rows.length) return 0;
+    rows.sort(function (a, b) {
+      return a.deadline - b.deadline || String(a.cart).localeCompare(String(b.cart));
+    });
+    var head = [
+      "구분", "온도 · 구간", "SLA 마감", "MISS 시작", "토트 / RCRT", "CT / 업체", "상품명", "상품바코드", "SKU ID",
+      "유닛(최근)", "처음 확인", "마지막 확인", "확인 횟수", "상태", "진열 시각", "판정",
+    ];
+    var aoa = [head];
+    rows.forEach(function (e) {
+      var resolved = !!e.resolvedTo;
+      var stow = e.stowAt
+        ? slaMissFmt(e.stowAt) + ":" + pad2(new Date(e.stowAt).getSeconds())
+        : resolved
+          ? slaMissFmt(e.resolvedFrom) + " ~ " + slaMissFmt(e.resolvedTo) + " 사이"
+          : "";
+      var judge = e.judge === "판정 필요" ? "판정 중 (재고 이력 조회 중)" : e.judge || "";
+      if (e.stowNote) judge += " (" + e.stowNote + ")";
+      aoa.push([
+        e.kind === "DR" ? "DR 직납" : "TR 이관",
+        e.row || "",
+        slaMissFmt(e.deadline),
+        slaMissFmt(e.deadline + SLA_PIVOT_MISS_AFTER_MS),
+        e.cart || "",
+        e.ct || "",
+        e.name || "",
+        e.barcode || "",
+        e.sku || "",
+        Number(e.qty) || 0,
+        slaMissFmt(e.firstSeen),
+        slaMissFmt(e.lastSeen),
+        e.seen || 0,
+        resolved ? "해소 (진열)" : "MISS 남음",
+        stow,
+        judge,
+      ]);
+    });
+    var ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws["!cols"] = [8, 14, 12, 12, 22, 16, 34, 16, 12, 9, 12, 12, 8, 11, 24, 30].map(function (w) {
+      return { wch: w };
+    });
+    ws["!autofilter"] = { ref: "A1:P" + aoa.length };
+    var wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "MISS 로그");
+    await slaMissSaveWorkbook(wb, "SLA MISS 로그 " + poFcCode() + " " + day + ".xlsx");
+    return rows.length;
+  }
+
+  /** 이 센터에 보관 중인 날짜 [{ day, count }] — 최근 날짜부터 */
+  function slaMissListDays() {
+    slaMissPruneOld();
+    var center = slaMissCenterId();
+    var prefix = SLA_MISS_LOG_PREFIX + center + ".";
+    var out = [];
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (!k || k.indexOf(prefix) !== 0) continue;
+        var day = k.slice(prefix.length);
+        var lg = slaMissLoad(center, day);
+        out.push({ day: day, count: Object.keys(lg.entries || {}).length });
+      }
+    } catch (eD) {}
+    var today = slaMissWorkDay(Date.now());
+    if (!out.some(function (d) { return d.day === today; })) out.push({ day: today, count: 0 });
+    out.sort(function (a, b) {
+      return a.day < b.day ? 1 : a.day > b.day ? -1 : 0;
+    });
+    return out;
+  }
+
+  window.__YAN4_SLA_MISS_LOG__ = {
+    days: slaMissListDays,
+    record: slaMissLogRecord,
+    download: slaMissDownload,
+    load: function (day) {
+      return slaMissLoad(slaMissCenterId(), day || slaMissWorkDay(Date.now()));
+    },
+  };
+
   /** 숨은 단축키 Ctrl+Shift+Alt+G — SLA 파일에 없는 GC 상품정보(상품명·유닛·바코드) 개별 조회 ON/OFF */
   var GC_INFO_LOOKUP_KEY = "yan4.sla.gcInfoLookup";
   function gcInfoLookupOn() {
@@ -13978,6 +14549,11 @@
         lastSlaProgressCaptureCtx: lastSlaProgressCaptureCtx,
         status: statusEl ? statusEl.textContent : "",
       };
+      try {
+        slaMissLogRecord(combined);
+      } catch (eMiss) {
+        console.warn("[SLA MISS 로그] 기록 실패", eMiss);
+      }
       if (combined && combined.summary) {
         statusEl.textContent =
           (skipDirect && !combined.empty ? "직납완료 · " : "") +
@@ -14523,6 +15099,77 @@
     toolbar.appendChild(directDoneLbl);
     toolbar.appendChild(btnAuto);
     toolbar.appendChild(btnCapAll);
+
+    var btnMissLog = document.createElement("button");
+    btnMissLog.type = "button";
+    btnMissLog.className = "yna4-sla-btn";
+    btnMissLog.textContent = "MISS 로그";
+    btnMissLog.title =
+      "SLA 전체 조회 때마다 쌓인 MISS 건(TR 이관 · DR 직납)을 날짜(07:00 기준)별 엑셀로 받습니다. 최근 7일 보관.\n같은 건은 한 줄 · 처음/마지막 확인 시각 · 진열 시각(재고 이력)";
+    var missMenu = null;
+    function closeMissMenu() {
+      if (missMenu && missMenu.parentNode) missMenu.parentNode.removeChild(missMenu);
+      missMenu = null;
+      document.removeEventListener("mousedown", onMissMenuOutside, true);
+    }
+    function onMissMenuOutside(ev) {
+      if (missMenu && !missMenu.contains(ev.target) && ev.target !== btnMissLog) closeMissMenu();
+    }
+    function downloadMissDay(day) {
+      closeMissMenu();
+      btnMissLog.disabled = true;
+      btnMissLog.textContent = "MISS 로그…";
+      var doneMiss = function (msg) {
+        btnMissLog.textContent = msg;
+        setTimeout(function () {
+          btnMissLog.textContent = "MISS 로그";
+          btnMissLog.disabled = false;
+        }, 1800);
+      };
+      slaMissDownload(day).then(
+        function (n) {
+          doneMiss(n ? n + "건 저장" : "기록 없음");
+        },
+        function (e) {
+          console.warn("[SLA MISS 로그] 저장 실패", e);
+          doneMiss("실패");
+        }
+      );
+    }
+    btnMissLog.addEventListener("click", function () {
+      if (btnMissLog.disabled) return;
+      if (missMenu) {
+        closeMissMenu();
+        return;
+      }
+      var days = slaMissListDays();
+      missMenu = document.createElement("div");
+      missMenu.className = "yna4-sla-misslog-menu";
+      var title = document.createElement("div");
+      title.className = "yna4-sla-misslog-menu-title";
+      title.textContent = "MISS 로그 받기 (최근 7일)";
+      missMenu.appendChild(title);
+      days.forEach(function (d, idx) {
+        var it = document.createElement("button");
+        it.type = "button";
+        it.className = "yna4-sla-misslog-menu-item";
+        it.textContent = d.day + (idx === 0 ? " (오늘)" : "") + " · " + d.count + "건";
+        it.disabled = !d.count;
+        it.addEventListener("click", function () {
+          downloadMissDay(d.day);
+        });
+        missMenu.appendChild(it);
+      });
+      var r = btnMissLog.getBoundingClientRect();
+      missMenu.style.left = Math.round(r.left) + "px";
+      missMenu.style.top = Math.round(r.bottom + 4) + "px";
+      /* SLA 화면이 맨 위 층(dialog · popover)에 떠 있어서 그 안에 붙여야 보임 */
+      (btnMissLog.closest("dialog, [popover], .yna4-shell-page-sla-inner") || document.body).appendChild(missMenu);
+      setTimeout(function () {
+        document.addEventListener("mousedown", onMissMenuOutside, true);
+      }, 0);
+    });
+    toolbar.appendChild(btnMissLog);
     toolbar.appendChild(btnStop);
     toolbar.appendChild(statusEl);
 
