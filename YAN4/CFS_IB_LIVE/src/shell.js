@@ -14658,6 +14658,7 @@
    * Stow 생산성 — PDA 진열 스캔(stow_work_logs) 기준. 구역(RCRT)별로 이어진 진열을 한 구간으로 보고
    *  시작: 조건1·4 직전 다른 토트 마지막 스캔 / 조건2 식사 끝(13 · 20시) / 조건3 근무 시작(8 · 13 · 17 · 21시)
    *  끝: 그 구간 마지막 스캔 · 식사(12~13 · 19~20시)와 겹친 만큼 실제로 뺌
+   *  건수 · 유닛: 성공한 진열(message = SUCCESS)만 — 실패한 진열 시도 수량은 안 셈
    */
   function recvBuildProductivitySql(ymd, workers, centerId, prefixes) {
     var day = recvYmdToDayInt(ymd);
@@ -14708,6 +14709,7 @@
       "        u.userid,",
       "        CAST(sw.createdat AS timestamp(3)) AS ts,",
       "        sw.eventtype,",
+      "        sw.message,",
       "        COALESCE(sw.quantity, 0) AS qty,",
       "        CASE",
     ]
@@ -14744,8 +14746,9 @@
         "        MIN(ts) AS first_ts,",
         "        MAX(ts) AS last_ts,",
         "        MAX(CASE WHEN is_first THEN prev_ts END) AS prev_ts,",
-        "        SUM(CASE WHEN eventtype IN ('STOW', 'STOW_COMPLETED') THEN 1 ELSE 0 END) AS scans,",
-        "        SUM(CASE WHEN eventtype IN ('STOW', 'STOW_COMPLETED') THEN qty ELSE 0 END) AS units",
+        "        -- 진열 실패(재고 부족 등 message <> SUCCESS)는 시간에만 쓰고 건수 · 유닛에서는 뺌",
+        "        SUM(CASE WHEN eventtype IN ('STOW', 'STOW_COMPLETED') AND message = 'SUCCESS' THEN 1 ELSE 0 END) AS scans,",
+        "        SUM(CASE WHEN eventtype IN ('STOW', 'STOW_COMPLETED') AND message = 'SUCCESS' THEN qty ELSE 0 END) AS units",
         "    FROM isl",
         "    WHERE area <> 'OTHER'",
         "    GROUP BY userid, area, sess_no",
