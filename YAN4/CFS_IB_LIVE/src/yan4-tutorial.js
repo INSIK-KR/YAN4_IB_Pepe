@@ -279,8 +279,8 @@
           "<b>캡처</b>: 진척율 · SLA · 이동중을 이미지 한 장으로 복사합니다 → 팀즈에 붙여넣기.<br><b>30min Auto</b>: 지금 조회 + 캡처하고 30분마다 반복합니다.",
       },
       {
-        t: inPage("sla", "button", "MISS 로그"),
-        title: "MISS 로그",
+        t: inPage("sla", "button", "MISS log"),
+        title: "MISS log",
         text:
           "「SLA 전체」로 조회할 때마다 <b>MISS</b> 칸에 있던 이관 · 직납 상품을 자동으로 모아 둡니다.<br>버튼을 누르고 날짜를 고르면 엑셀로 받습니다(최근 7일).<br>엑셀에서 <b>언제부터 MISS였는지</b>, <b>언제 진열됐는지</b> 확인합니다.",
       },
