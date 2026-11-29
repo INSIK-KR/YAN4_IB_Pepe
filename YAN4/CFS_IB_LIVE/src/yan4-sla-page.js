@@ -486,6 +486,44 @@
   var toteSkuEnrichCache = Object.create(null);
   /** SharePoint SLA에 GC가 없을 때 inventory 재고조회로 채우는 상세 상품정보 */
   var inventoryGcFallbackCache = Object.create(null);
+  /** 숨은 단축키 Ctrl+Shift+Alt+G — SLA 파일에 없는 GC 상품정보(상품명·유닛·바코드) 개별 조회 ON/OFF */
+  var GC_INFO_LOOKUP_KEY = "yan4.sla.gcInfoLookup";
+  function gcInfoLookupOn() {
+    try {
+      return localStorage.getItem(GC_INFO_LOOKUP_KEY) !== "off";
+    } catch (eG) {
+      return true;
+    }
+  }
+  function gcInfoToast(msg) {
+    try {
+      var d = document.createElement("div");
+      d.textContent = msg;
+      d.style.cssText =
+        "position:fixed;right:16px;bottom:16px;z-index:2147483647;background:#0f172a;color:#fff;padding:10px 14px;border-radius:8px;font:600 12px 'Segoe UI','Malgun Gothic',sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.25);white-space:pre-line";
+      document.body.appendChild(d);
+      setTimeout(function () {
+        d.remove();
+      }, 3500);
+    } catch (eT) {}
+  }
+  document.addEventListener(
+    "keydown",
+    function (ev) {
+      if (!(ev.ctrlKey && ev.shiftKey && ev.altKey && (ev.code === "KeyG" || /^g$/i.test(ev.key)))) return;
+      ev.preventDefault();
+      var next = !gcInfoLookupOn();
+      try {
+        localStorage.setItem(GC_INFO_LOOKUP_KEY, next ? "on" : "off");
+      } catch (eS) {}
+      gcInfoToast(
+        next
+          ? "GC 상품정보 개별 조회 ON\nSLA 파일에 없는 GC도 상품명을 받아옵니다."
+          : "GC 상품정보 개별 조회 OFF\nSLA 파일에 없는 GC는 상품명 없이 빠르게 조회합니다."
+      );
+    },
+    true
+  );
 
   function normKey(s) {
     return String(s || "")
@@ -2828,7 +2866,7 @@
       if (i + 1 < gcs.length) await sleep(NETWORK_DELAY_MS);
     }
     /** SLA GC 매칭 실패 · 진열대기/진열중만 — 드릴다운 상품명·유닛·바코드용 재고조회 */
-    missingGcs = Object.keys(gcMissingSla);
+    missingGcs = gcInfoLookupOn() ? Object.keys(gcMissingSla) : [];
     for (i = 0; i < missingGcs.length; i++) {
       if (stopRequested) break;
       if (
