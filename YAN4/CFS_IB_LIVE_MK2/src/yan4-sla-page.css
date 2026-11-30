@@ -100,6 +100,38 @@
   cursor: default;
 }
 
+.yna4-sla-misslog-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.yna4-sla-misslog-menu-row .yna4-sla-misslog-menu-item {
+  flex: 1 1 auto;
+}
+
+.yna4-sla-misslog-menu-del {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  background: #fff;
+  color: #dc2626;
+  cursor: pointer;
+}
+
+.yna4-sla-misslog-menu-del:hover:not(:disabled) {
+  background: #fef2f2;
+}
+
+.yna4-sla-misslog-menu-del:disabled {
+  border-color: #e2e8f0;
+  color: #cbd5e1;
+  cursor: default;
+}
+
 .yna4-sla-gcinfo-off {
   display: inline-flex;
   align-items: center;
