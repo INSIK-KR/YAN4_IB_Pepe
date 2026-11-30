@@ -860,15 +860,17 @@
 
   /** 사라진 건만 — 재고조회(과거 포함)로 inventoryId → 재고 이력의 마지막 감소 시각 = 진열 시각 */
   /**
-   * 엑셀 받을 때 — 건마다 재고조회(과거 포함)로 지금 수량 확인
+   * 엑셀 받을 때 — 애매한 건(판정 필요 · 판정 불가)만 재고조회(과거 포함)
+   * SLA 피벗에서 MISS로 직접 확인한 건은 MISS 확정이라 조회하지 않음.
    *  · 재고 남음 → MISS 남음
-   *  · 재고 0 → 재고 이력의 마지막 감소 = 진열 시각. 마감 전이면 MISS 아님(목록에서 뺌), 마감 뒤면 해소(진열)
-   * 이미 진열 시각이 있는 건은 다시 안 봄. 한 건씩 차례로.
+   *  · 재고 0 → 재고 이력의 마지막 감소 = 진열 시각. 마감 전이면 MISS 아님(목록에서 뺌), 마감 뒤면 진열 시각 판정
+   * 한 건씩 차례로.
    */
   async function slaMissVerify(center, day, onProgress) {
     var log = slaMissLoad(center, day);
     var list = Object.keys(log.entries).filter(function (k) {
-      return !log.entries[k].stowAt;
+      var en = log.entries[k];
+      return !en.stowAt && (en.judge === "판정 필요" || en.judge === "판정 불가");
     });
     var results = Object.create(null);
     var loginNeeded = false;
@@ -15144,7 +15146,7 @@
     btnMissLog.className = "yna4-sla-btn yna4-sla-btn--misslog";
     btnMissLog.textContent = "MISS log";
     btnMissLog.title =
-      "SLA 전체 조회 때마다 쌓인 MISS 건(TR 이관 · DR 직납)을 날짜(07:00 기준)별 엑셀로 받습니다. 최근 7일 보관.\n받을 때 재고를 확인해 이미 진열된 건은 진열 시각으로 판정(마감 전 진열은 뺌) · 날짜 옆 「삭제」로 그날 기록 지우기";
+      "SLA 전체 조회 때마다 쌓인 MISS 건(TR 이관 · DR 직납)을 날짜(07:00 기준)별 엑셀로 받습니다. 최근 7일 보관.\n받을 때 조회 사이에 사라진 애매한 건만 재고 이력으로 진열 시각 판정(마감 전 진열은 뺌) · 날짜 옆 「삭제」로 그날 기록 지우기";
     var missMenu = null;
     function closeMissMenu() {
       if (missMenu && missMenu.parentNode) missMenu.parentNode.removeChild(missMenu);
