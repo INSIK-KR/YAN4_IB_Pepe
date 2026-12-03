@@ -488,7 +488,7 @@
   var inventoryGcFallbackCache = Object.create(null);
   /* ───────── SLA MISS 로그 (TR 이관 · DR 직납만, RocketMart · AG 제외) ─────────
    * 「SLA 전체」 조회가 끝날 때마다 그 시점 MISS 건을 하루치 로그에 쌓음 (같은 건은 한 줄로 합침)
-   *  - TR 같은 건: 토트(GC) + 상품바코드 / DR 같은 건: RCRT + SKU
+   *  - TR 같은 건: 토트(GC) + 상품바코드 / DR 같은 건: RCRT + SKU + 마감(트럭)
    *  - 다음 조회에서 사라지면 해소(진열) — 진열 시각은 WMS 재고조회(과거 인벤토리 포함) → 재고 이력에서 찾음
    *  - 직전 조회엔 마감 전이었는데 이번 조회에 사라진 건 → 그 진열 시각으로 MISS 여부 판정
    *  - 운영일 07:00 ~ 익일 06:59 기준 · 센터별 · 최근 7일만 보관
@@ -621,6 +621,7 @@
     if (direct && direct.allRows) {
       var lookup = lastShrinkSlaLookup;
       var row, locs, k, rec, skuKey;
+      var share = directShareIndex(direct.allRows);
       for (i = 0; i < direct.allRows.length; i++) {
         row = direct.allRows[i];
         if (!row || !row.skuSeq || row.source === "unload_pending_po") continue;
@@ -635,14 +636,15 @@
           if (qty <= 0) continue;
           locs = [{ loc: "", qty: qty, skuId: "" }];
         }
+        if (locs[0].loc) locs = directShareEntries(share[skuKey], row, locs);
         for (k = 0; k < locs.length; k++) {
           if (!(Number(locs[k].qty) > 0)) continue;
           rec = null;
           if (lookup && lookup.bySkuId && locs[k].skuId) rec = lookup.bySkuId[locs[k].skuId] || null;
-          key = "DR|" + (locs[k].loc || "-") + "|" + skuKey;
+          key = "DR|" + (locs[k].loc || "-") + "|" + skuKey + "|" + row.slaAt.getTime();
           if (out[key]) {
-            /* 같은 SKU 가 여러 하차 줄에 있어도 RCRT 유닛은 SKU 단위 — 한 번만, 마감은 이른 쪽 */
-            if (row.slaAt.getTime() < out[key].deadline) out[key].deadline = row.slaAt.getTime();
+            /* 마감이 같은 하차 줄 — 줄별 몫이라 더함 */
+            out[key].qty += Number(locs[k].qty) || 0;
             continue;
           }
           out[key] = {
@@ -662,6 +664,16 @@
     return { items: out, hasTr: !!(xfer && xfer.allRows), hasDr: !!(direct && direct.allRows) };
   }
 
+  /** 예전 기록(1.0.265 처음 빌드까지)의 DR 키에는 마감이 없음 — 붙여서 같은 건이 두 줄이 되지 않게 */
+  function slaMissFixDrKeys(items) {
+    Object.keys(items || {}).forEach(function (k) {
+      var it = items[k];
+      if (!it || it.kind !== "DR" || k.split("|").length !== 3) return;
+      delete items[k];
+      items[k + "|" + it.deadline] = it;
+    });
+  }
+
   function slaMissIsMiss(deadlineMs, atMs) {
     return atMs - deadlineMs >= SLA_PIVOT_MISS_AFTER_MS;
   }
@@ -678,6 +690,8 @@
     var day = slaMissWorkDay(queryMs);
     var log = slaMissLoad(center, day);
     if (queryMs <= (log.lastQueryAt || 0)) return;
+    slaMissFixDrKeys(log.entries);
+    slaMissFixDrKeys(log.prev && log.prev.items);
     var got = slaMissCollectItems(combined, queryMs);
     var cur = got.items;
     var key, it, e;
@@ -868,6 +882,26 @@
    */
   async function slaMissVerify(center, day, onProgress) {
     var log = slaMissLoad(center, day);
+    /* 같은 RCRT · SKU 에 남아 있는 다른 트럭 몫 (마지막 조회 기준) */
+    var otherTruckQty = function (key, en) {
+      if (en.kind !== "DR") return 0;
+      var sum = 0;
+      var seen = Object.create(null);
+      var add = function (items, openOnly) {
+        Object.keys(items || {}).forEach(function (k2) {
+          var o = items[k2];
+          if (k2 === key || seen[k2] || !o || o.kind !== "DR") return;
+          if (o.cart !== en.cart || o.sku !== en.sku || o.deadline === en.deadline) return;
+          if (openOnly && (o.resolvedTo || !o.seen)) return;
+          seen[k2] = 1;
+          sum += Number(o.qty) || 0;
+        });
+      };
+      add(log.entries, true);
+      add(log.prev && log.prev.items, false);
+      return sum;
+    };
+    var others;
     var list = Object.keys(log.entries).filter(function (k) {
       var en = log.entries[k];
       return !en.stowAt && (en.judge === "판정 필요" || en.judge === "판정 불가");
@@ -904,12 +938,14 @@
           results[k] = { note: "재고조회에 없음" };
           continue;
         }
-        if (inv.qty > 0) {
-          results[k] = { left: inv.qty };
+        others = otherTruckQty(k, e);
+        if (inv.qty - others > 0) {
+          results[k] = { left: inv.qty - others };
           continue;
         }
         from = e.deadline - 24 * 3600000;
         to = Math.min(nowMs, e.deadline + 3 * 86400000);
+        if (others && e.resolvedTo) to = Math.min(to, e.resolvedTo); /* 뒤 트럭 진열을 이 건 진열로 보지 않게 */
         got = 0;
         for (n = 0; n < Math.min(3, inv.ids.length); n++) {
           await sleep(NETWORK_DELAY_MS);
@@ -3030,13 +3066,14 @@
         }
       } else if (gcKey && isSlaDirectRcrtLoc(gcKey)) {
         // 직납 로케이션(1007-RCRT2/3/4/22/44): SKU 별로 FULLNAME 전부 + quantity 합계 유지
-        pushSlaDirectLoc(directLocBySkuId, skuId, gcKey, qty, skuId);
+        pushSlaDirectLoc(directLocBySkuId, skuId, gcKey, qty, skuId, rec.createdAtMs);
         pushSlaDirectLoc(
           directLocByExtId,
           normalizeDirectSkuJoinKey(extId),
           gcKey,
           qty,
-          skuId
+          skuId,
+          rec.createdAtMs
         );
       }
     }
@@ -3293,7 +3330,7 @@
   window.__YAN4_DIRECT_RCRT__ = { isDirect: isSlaDirectRcrtLoc };
 
   /** skuId: SLA 행의 내부 skuid — inventory 로케이션 조회 결과에서 이 SKU 수량만 고를 때 씀 */
-  function pushSlaDirectLoc(bucket, key, loc, qty, skuId) {
+  function pushSlaDirectLoc(bucket, key, loc, qty, skuId, createdMs) {
     if (!key || !loc) return;
     var list = bucket[key];
     if (!list) list = bucket[key] = [];
@@ -3302,10 +3339,11 @@
       if (list[i].loc === loc) {
         list[i].qty += Number(qty) || 0;
         if (!list[i].skuId && skuId) list[i].skuId = skuId;
+        if (isFinite(createdMs) && !(list[i].createdMs <= createdMs)) list[i].createdMs = createdMs;
         return;
       }
     }
-    list.push({ loc: loc, qty: Number(qty) || 0, skuId: skuId || "" });
+    list.push({ loc: loc, qty: Number(qty) || 0, skuId: skuId || "", createdMs: createdMs });
   }
 
   /**
@@ -3325,9 +3363,17 @@
         ext && lookup.directLocByExtId ? lookup.directLocByExtId[ext] : null;
     }
     if (!list || !list.length) return [];
-    return list.map(function (e) {
-      return { loc: e.loc, qty: e.qty, skuId: e.skuId || "" };
-    });
+    /* 먼저 입고된 RCRT 부터 — 같은 SKU 가 여러 트럭일 때 빠른 트럭에 먼저 보여 줌 (없으면 파일 순서) */
+    return list
+      .slice()
+      .sort(function (a, b) {
+        var ca = isFinite(a.createdMs) ? a.createdMs : Infinity;
+        var cb = isFinite(b.createdMs) ? b.createdMs : Infinity;
+        return ca === cb ? 0 : ca < cb ? -1 : 1;
+      })
+      .map(function (e) {
+        return { loc: e.loc, qty: e.qty, skuId: e.skuId || "" };
+      });
   }
 
   /** SLA 파일 RCRT 유닛 합계 — SLA 에 직납 RCRT 가 없으면 null */
@@ -11714,29 +11760,81 @@
     );
   }
 
-  /**
-   * 직납 피벗 셀 값 (RCRT 유닛 기준).
-   * unitsForSku(sku) 가 숫자면 그 SKU 를 셀당 1번만 더하고, null 이면 그 행은 하차 미진열.
-   * 레거시 PO대기(unload_pending_po) 행은 항상 하차 미진열.
-   */
-  function directPivotCellValue(rows, unitsForSku) {
-    var total = 0;
-    var seen = Object.create(null);
-    var i, row, gap, key, u;
-    for (i = 0; i < rows.length; i++) {
-      row = rows[i];
-      gap = directRowGapQty(row);
-      if (gap <= 0) continue;
+  /** SKU → 그 SKU 의 하차 줄 (마감 빠른 순 · 미진열 > 0 · 피벗에 나오는 줄만) */
+  function directShareIndex(allRows) {
+    var idx = Object.create(null);
+    var i, row, key;
+    for (i = 0; i < (allRows || []).length; i++) {
+      row = allRows[i];
+      if (!row || !row.rowKey || !row.timeCol || row.source === "unload_pending_po") continue;
+      if (directRowGapQty(row) <= 0) continue;
       key = normalizeDirectSkuJoinKey(row.skuSeq);
-      u =
-        key && row.source !== "unload_pending_po" ? unitsForSku(row.skuSeq) : null;
-      if (u == null) {
-        total += gap;
-        continue;
-      }
-      if (seen[key]) continue;
-      seen[key] = 1;
-      total += Number(u) || 0;
+      if (!key) continue;
+      (idx[key] || (idx[key] = [])).push(row);
+    }
+    var t = function (r) {
+      return r.slaAt && !isNaN(r.slaAt.getTime()) ? r.slaAt.getTime() : Infinity;
+    };
+    for (key in idx) {
+      idx[key].sort(function (a, b) {
+        var ta = t(a);
+        var tb = t(b);
+        return ta === tb ? 0 : ta < tb ? -1 : 1;
+      });
+    }
+    return idx;
+  }
+
+  /**
+   * 같은 SKU 가 발주번호가 다른 여러 트럭으로 왔을 때 — RCRT 유닛 합계를 발주별 미진열 수량만큼
+   * 마감 빠른 트럭부터 채움. 남는 유닛은 가장 빠른 트럭에 (마감이 늦게 잡혀 MISS 가 숨지 않게).
+   * 총수량은 그대로. 반환: rows 순서대로 유닛
+   */
+  function splitDirectUnits(rows, total) {
+    var left = Math.max(0, Number(total) || 0);
+    var out = rows.map(function (row) {
+      var n = Math.min(left, directRowGapQty(row));
+      left -= n;
+      return n;
+    });
+    if (out.length) out[0] += left;
+    return out;
+  }
+
+  /** RCRT 목록에서 이 하차 줄 몫만 — 같은 SKU 줄이 하나거나 수량을 모르면 전부 */
+  function directShareEntries(rows, row, entries) {
+    var at = rows ? rows.indexOf(row) : -1;
+    if (at < 0 || rows.length < 2) return entries;
+    var total = 0;
+    var i;
+    for (i = 0; i < entries.length; i++) {
+      if (entries[i].qty == null || !isFinite(entries[i].qty)) return entries;
+      total += Number(entries[i].qty) || 0;
+    }
+    var units = splitDirectUnits(rows, total);
+    var from = 0;
+    for (i = 0; i < at; i++) from += units[i];
+    var to = from + units[at];
+    var pos = 0;
+    var out = [];
+    var q, n;
+    for (i = 0; i < entries.length; i++) {
+      q = Number(entries[i].qty) || 0;
+      n = Math.min(pos + q, to) - Math.max(pos, from);
+      pos += q;
+      if (n > 0) out.push(Object.assign({}, entries[i], { qty: n }));
+    }
+    return out;
+  }
+
+  /** 직납 피벗 셀 값 — 줄별 RCRT 몫(slaUnits) 합계. 몫을 모르는 줄은 하차 미진열 */
+  function directPivotCellValue(rows) {
+    var total = 0;
+    var i, gap;
+    for (i = 0; i < rows.length; i++) {
+      gap = directRowGapQty(rows[i]);
+      if (gap <= 0) continue;
+      total += typeof rows[i].slaUnits === "number" ? rows[i].slaUnits : gap;
     }
     return total;
   }
@@ -11849,14 +11947,18 @@
     var matrix = bundle.matrix;
     var total = 0;
     var v;
+    var share = directShareIndex(ctx.allRows);
+    for (k in share) {
+      var units = slaRcrtUnitsForSku(slaLookup, share[k][0].skuSeq);
+      if (units == null && live.units[k] !== undefined) units = live.units[k];
+      var parts = units == null ? null : splitDirectUnits(share[k], units);
+      for (i = 0; i < share[k].length; i++) {
+        share[k][i].slaUnits = parts ? parts[i] : null;
+      }
+    }
     for (k in groups) {
       g = groups[k];
-      v = directPivotCellValue(g.rows, function (sku) {
-        var sla = slaRcrtUnitsForSku(slaLookup, sku);
-        if (sla != null) return sla;
-        var lk = normalizeDirectSkuJoinKey(sku);
-        return lk && live.units[lk] !== undefined ? live.units[lk] : null;
-      });
+      v = directPivotCellValue(g.rows);
       if (!matrix[g.rowKey]) matrix[g.rowKey] = Object.create(null);
       matrix[g.rowKey][g.timeCol] = v;
       total += v;
@@ -12094,7 +12196,7 @@
   }
 
   /**
-   * 드릴 RCRT 조회 결과. onDone(results) — results[i] = { units, failed }
+   * 드릴 RCRT 조회 결과. onDone(results) — results[i] = { units, share, failed } · share: 이 하차 줄 몫
    * units: SLA RCRT 의 지금 SKU 재고 합계 (SLA 에 없는 SKU 는 null), failed: 조회 실패·로그인 풀림
    */
   async function loadDirectDrillRcrtLocations(itemLines, tbody, onDone, noLive, onProgress) {
@@ -12132,6 +12234,7 @@
           ? tr.children[DIRECT_DRILL_UNITS_COL]
           : null;
       function paint(entries) {
+        entries = directShareEntries(itemLines[mi].shareRows, itemLines[mi].srcRow, entries);
         fillDirectDrillLocationCell(
           td,
           entries.map(function (e) {
@@ -12139,6 +12242,9 @@
           })
         );
         if (unitsTd) fillDirectDrillUnitsCell(unitsTd, entries);
+        return entries.reduce(function (sum, e) {
+          return sum + (Number(e.qty) || 0);
+        }, 0);
       }
       function alive() {
         return tbody.isConnected;
@@ -12166,7 +12272,7 @@
           results[mi] = FAILED;
           return;
         }
-        paint(checked.entries);
+        var shareUnits = paint(checked.entries);
         if (!checked.ok) {
           markDirectDrillLookupFailed(td, unitsTd);
           results[mi] = FAILED;
@@ -12177,7 +12283,7 @@
         for (ei = 0; ei < checked.entries.length; ei++) {
           liveUnits += Number(checked.entries[ei].qty) || 0;
         }
-        results[mi] = { units: liveUnits, failed: false };
+        results[mi] = { units: liveUnits, share: shareUnits, failed: false };
         return;
       }
       // SLA 파일에 없는 SKU — SKU 로 inventory 조회해서 재고 있는 RCRT
@@ -12206,14 +12312,14 @@
       var liveEntries = live.entries.filter(function (e) {
         return e.qty == null || e.qty > 0;
       });
-      paint(liveEntries);
+      var nonSlaShare = paint(liveEntries);
       // SLA 에 없는 SKU 도 직납 RCRT 실시간 재고로 (없으면 0)
       var nonSlaUnits = 0;
       var ni;
       for (ni = 0; ni < liveEntries.length; ni++) {
         nonSlaUnits += Number(liveEntries[ni].qty) || 0;
       }
-      results[mi] = { units: nonSlaUnits, failed: false };
+      results[mi] = { units: nonSlaUnits, share: nonSlaShare, failed: false };
     }
 
     async function worker() {
@@ -12285,8 +12391,40 @@
     var now = new Date();
     var stamp = pad2(now.getHours()) + ":" + pad2(now.getMinutes());
     var ck, cell, rows, hasFail, ri, rk, oldVal, newVal, delta;
+    /* 같은 SKU 가 다른 칸(다른 트럭)에도 있으면 그 칸도 같이 다시 나눔 */
+    var share = directShareIndex(drillCtx.allRows);
+    var byCell = Object.create(null);
+    var sk, parts;
+    for (sk in liveBySku) {
+      if (failedSku[sk] || !share[sk]) continue;
+      parts = splitDirectUnits(share[sk], liveBySku[sk]);
+      for (ri = 0; ri < share[sk].length; ri++) {
+        rk = share[sk][ri];
+        ck = rk.rowKey + "\u0001" + rk.timeCol;
+        (byCell[ck] || (byCell[ck] = [])).push({ row: rk, units: parts[ri] });
+        if (!cellKeys[ck]) cellKeys[ck] = { rowKey: rk.rowKey, timeCol: rk.timeCol, other: true };
+      }
+    }
     for (ck in cellKeys) {
       cell = cellKeys[ck];
+      if (cell.other) {
+        /* 안 연 칸 — 이 SKU 몫이 바뀐 만큼만 */
+        delta = 0;
+        hasFail = false;
+        for (ri = 0; ri < byCell[ck].length; ri++) {
+          if (typeof byCell[ck][ri].row.slaUnits !== "number") hasFail = true;
+          else delta += byCell[ck][ri].units - byCell[ck][ri].row.slaUnits;
+        }
+        if (hasFail) continue;
+        for (ri = 0; ri < byCell[ck].length; ri++) byCell[ck][ri].row.slaUnits = byCell[ck][ri].units;
+        if (!delta) continue;
+        if (!matrix[cell.rowKey]) matrix[cell.rowKey] = Object.create(null);
+        oldVal = Number(matrix[cell.rowKey][cell.timeCol]) || 0;
+        newVal = Math.max(0, oldVal + delta);
+        matrix[cell.rowKey][cell.timeCol] = newVal;
+        if (wrap) updateDirectPivotCellDom(wrap, matrix, cell, oldVal, newVal, newVal - oldVal, stamp);
+        continue;
+      }
       if (
         pending &&
         pending[cell.rowKey] &&
@@ -12308,10 +12446,8 @@
         out.skipped++;
         continue;
       }
-      newVal = directPivotCellValue(rows, function (sku) {
-        var k = normalizeDirectSkuJoinKey(sku);
-        return k && liveBySku[k] !== undefined ? liveBySku[k] : null;
-      });
+      for (ri = 0; ri < (byCell[ck] || []).length; ri++) byCell[ck][ri].row.slaUnits = byCell[ck][ri].units;
+      newVal = directPivotCellValue(rows);
       if (!matrix[cell.rowKey]) matrix[cell.rowKey] = Object.create(null);
       oldVal = Number(matrix[cell.rowKey][cell.timeCol]) || 0;
       matrix[cell.rowKey][cell.timeCol] = newVal;
@@ -12380,6 +12516,7 @@
   async function buildDirectDrillItemLines(unloadMatches, drillCtx) {
     var out = [];
     var ui, u, line, gapQty;
+    var share = directShareIndex(drillCtx && drillCtx.allRows);
     for (ui = 0; ui < unloadMatches.length; ui++) {
       if (stopRequested) break;
       u = unloadMatches[ui];
@@ -12402,6 +12539,8 @@
         source: u.source || "po",
         rowKey: u.rowKey || "",
         timeCol: u.timeCol || "",
+        srcRow: u,
+        shareRows: share[normalizeDirectSkuJoinKey(u.skuSeq)] || null,
       };
       out.push(line);
     }
@@ -12642,7 +12781,7 @@
             var ri;
             for (ri = itemLines.length - 1; ri >= 0; ri--) {
               var res = results[ri];
-              if (!res || res.failed || res.units == null || res.units > 0) continue;
+              if (!res || res.failed || res.units == null || (res.units > 0 && res.share > 0)) continue;
               if (tbody.children[ri]) {
                 tbody.removeChild(tbody.children[ri]);
                 stowed++;
