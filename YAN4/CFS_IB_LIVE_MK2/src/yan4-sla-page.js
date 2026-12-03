@@ -636,12 +636,24 @@
           if (qty <= 0) continue;
           locs = [{ loc: "", qty: qty, skuId: "" }];
         }
-        if (locs[0].loc) locs = directShareEntries(share[skuKey], row, locs);
+        var part = locs[0].loc ? directShareForRow(share[skuKey], row, locs) : null;
+        if (part) locs = part.entries;
+        if (part && part.unsure) {
+          /* 어느 트럭 RCRT 인지 모름 — RCRT 를 묶어 이 트럭 몫 한 건으로 */
+          locs = [{
+            loc: part.entries.map(function (e) {
+              return e.loc;
+            }).join(", "),
+            qty: part.units,
+            skuId: part.entries[0].skuId,
+            unsure: true,
+          }];
+        }
         for (k = 0; k < locs.length; k++) {
           if (!(Number(locs[k].qty) > 0)) continue;
           rec = null;
           if (lookup && lookup.bySkuId && locs[k].skuId) rec = lookup.bySkuId[locs[k].skuId] || null;
-          key = "DR|" + (locs[k].loc || "-") + "|" + skuKey + "|" + row.slaAt.getTime();
+          key = "DR|" + (locs[k].unsure ? "?" : locs[k].loc || "-") + "|" + skuKey + "|" + row.slaAt.getTime();
           if (out[key]) {
             /* 마감이 같은 하차 줄 — 줄별 몫이라 더함 */
             out[key].qty += Number(locs[k].qty) || 0;
@@ -657,6 +669,7 @@
             barcode: rec && rec.barcode ? String(rec.barcode) : "",
             sku: String(row.skuSeq),
             qty: Number(locs[k].qty) || 0,
+            unsure: !!locs[k].unsure,
           };
         }
       }
@@ -671,6 +684,34 @@
       if (!it || it.kind !== "DR" || k.split("|").length !== 3) return;
       delete items[k];
       items[k + "|" + it.deadline] = it;
+    });
+  }
+
+  /**
+   * 같은 트럭 · SKU 인데 RCRT 가 「확인 필요」 ↔ 확실로 바뀌면 키가 달라짐 —
+   * 사라진 걸로 보지 않게 지금 키로 옮김 (처음 확인 시각 · 횟수 유지)
+   */
+  function slaMissMoveUnsure(log, cur) {
+    var now = Object.create(null);
+    var group = function (k) {
+      return k.split("|").slice(2).join("|");
+    };
+    Object.keys(cur).forEach(function (k) {
+      if (cur[k].kind === "DR") (now[group(k)] || (now[group(k)] = [])).push(k);
+    });
+    [log.entries, log.prev && log.prev.items].forEach(function (items) {
+      Object.keys(items || {}).forEach(function (k) {
+        var it = items[k];
+        if (!it || it.kind !== "DR" || cur[k] || it.resolvedTo) return;
+        var to = (now[group(k)] || []).filter(function (k2) {
+          return !!cur[k2].unsure !== !!it.unsure;
+        })[0];
+        if (!to) return;
+        if (!items[to]) {
+          items[to] = Object.assign({}, it, { cart: cur[to].cart, barcode: cur[to].barcode, qty: cur[to].qty, unsure: cur[to].unsure });
+        }
+        delete items[k];
+      });
     });
   }
 
@@ -694,6 +735,7 @@
     slaMissFixDrKeys(log.prev && log.prev.items);
     var got = slaMissCollectItems(combined, queryMs);
     var cur = got.items;
+    slaMissMoveUnsure(log, cur);
     var key, it, e;
     /* 1) 지금 MISS 인 건 */
     for (key in cur) {
@@ -711,6 +753,7 @@
       e.seen = (e.seen || 0) + 1;
       e.lastSeen = queryMs;
       e.qty = it.qty;
+      if (it.unsure) e.cart = it.cart;
       e.resolvedFrom = 0;
       e.resolvedTo = 0;
       e.stowAt = 0;
@@ -918,6 +961,10 @@
         results[k] = { note: "토트 · RCRT 정보 없음" };
         continue;
       }
+      if (e.unsure) {
+        results[k] = { note: "같은 상품이 여러 트럭 — 어느 RCRT인지 알 수 없음" };
+        continue;
+      }
       if (loginNeeded) {
         results[k] = { note: "재고조회 로그인 필요" };
         continue;
@@ -1064,7 +1111,7 @@
         e.row || "",
         slaMissFmt(e.deadline),
         slaMissFmt(e.deadline + SLA_PIVOT_MISS_AFTER_MS),
-        e.cart || "",
+        (e.cart || "") + (e.unsure ? " (확인 필요)" : ""),
         e.ct || "",
         e.name || "",
         e.barcode || "",
@@ -3340,10 +3387,12 @@
         list[i].qty += Number(qty) || 0;
         if (!list[i].skuId && skuId) list[i].skuId = skuId;
         if (isFinite(createdMs) && !(list[i].createdMs <= createdMs)) list[i].createdMs = createdMs;
+        /* 하나라도 입고 시각을 모르면 NaN */
+        list[i].createdMaxMs = isFinite(createdMs) ? Math.max(list[i].createdMaxMs, createdMs) : NaN;
         return;
       }
     }
-    list.push({ loc: loc, qty: Number(qty) || 0, skuId: skuId || "", createdMs: createdMs });
+    list.push({ loc: loc, qty: Number(qty) || 0, skuId: skuId || "", createdMs: createdMs, createdMaxMs: isFinite(createdMs) ? createdMs : NaN });
   }
 
   /**
@@ -3372,7 +3421,7 @@
         return ca === cb ? 0 : ca < cb ? -1 : 1;
       })
       .map(function (e) {
-        return { loc: e.loc, qty: e.qty, skuId: e.skuId || "" };
+        return { loc: e.loc, qty: e.qty, skuId: e.skuId || "", createdMaxMs: e.createdMaxMs };
       });
   }
 
@@ -11801,30 +11850,89 @@
     return out;
   }
 
-  /** RCRT 목록에서 이 하차 줄 몫만 — 같은 SKU 줄이 하나거나 수량을 모르면 전부 */
-  function directShareEntries(rows, row, entries) {
-    var at = rows ? rows.indexOf(row) : -1;
-    if (at < 0 || rows.length < 2) return entries;
+  /**
+   * 이 하차 줄(트럭)의 RCRT — { entries, units, unsure }
+   * 뒤 트럭 하차 전에 입고된 RCRT 는 앞 트럭 것이 확실. 어느 트럭 것인지 모르는 RCRT 는
+   * 그 RCRT 일 수 있는 트럭 줄에 모두 넣고 unsure:true (units 는 이 줄 몫).
+   */
+  function directShareForRow(rows, row, entries) {
     var total = 0;
-    var i;
+    var i, j;
+    var known = true;
     for (i = 0; i < entries.length; i++) {
-      if (entries[i].qty == null || !isFinite(entries[i].qty)) return entries;
+      if (entries[i].qty == null || !isFinite(entries[i].qty)) known = false;
       total += Number(entries[i].qty) || 0;
     }
+    var at = rows ? rows.indexOf(row) : -1;
+    if (at < 0 || rows.length < 2 || !known) return { entries: entries, units: total, unsure: false };
     var units = splitDirectUnits(rows, total);
-    var from = 0;
-    for (i = 0; i < at; i++) from += units[i];
-    var to = from + units[at];
-    var pos = 0;
-    var out = [];
-    var q, n;
-    for (i = 0; i < entries.length; i++) {
-      q = Number(entries[i].qty) || 0;
-      n = Math.min(pos + q, to) - Math.max(pos, from);
-      pos += q;
-      if (n > 0) out.push(Object.assign({}, entries[i], { qty: n }));
+    if (units[at] <= 0) return { entries: [], units: 0, unsure: false };
+    /* 하차시각이 같은 줄끼리는 한 트럭으로 */
+    var groups = [];
+    var mine = null;
+    var before = 0;
+    var base, g;
+    for (i = 0; i < rows.length; i++) {
+      if (units[i] <= 0) continue;
+      base = rows[i].slaBaseAt ? rows[i].slaBaseAt.getTime() : NaN;
+      g = groups[groups.length - 1];
+      if (!g || g.base !== base) {
+        g = { base: base, units: 0, pool: [], sure: 0 };
+        groups.push(g);
+      }
+      if (i === at) {
+        mine = g;
+        before = g.units;
+      }
+      g.units += units[i];
     }
-    return out;
+    var rest = [];
+    var cand;
+    for (i = 0; i < entries.length; i++) {
+      if (!(Number(entries[i].qty) > 0)) continue;
+      cand = groups.filter(function (x) {
+        return !(x.base > entries[i].createdMaxMs);
+      });
+      if (!cand.length) cand = [groups[0]];
+      if (cand.length === 1) {
+        cand[0].pool.push(entries[i]);
+        cand[0].sure += Number(entries[i].qty);
+      } else rest.push({ entry: entries[i], cand: cand });
+    }
+    var need = groups.filter(function (x) {
+      return x.units > x.sure;
+    });
+    var unsure = false;
+    for (i = 0; i < rest.length; i++) {
+      cand = rest[i].cand.filter(function (x) {
+        return need.indexOf(x) >= 0;
+      });
+      if (!cand.length) cand = rest[i].cand;
+      for (j = 0; j < cand.length; j++) cand[j].pool.push(rest[i].entry);
+      if (cand.length > 1 && cand.indexOf(mine) >= 0) unsure = true;
+    }
+    var poolSum = mine.pool.reduce(function (n, e) {
+      return n + Number(e.qty);
+    }, 0);
+    if (!unsure && poolSum !== mine.units) {
+      /* 입고 시각과 발주 수량이 안 맞음 — 단정하지 않고 전부 보여 줌 */
+      unsure = groups.length > 1;
+      if (unsure) mine.pool = entries.filter(function (e) {
+        return Number(e.qty) > 0;
+      });
+    }
+    if (unsure) return { entries: mine.pool, units: units[at], unsure: true };
+    /* 같은 트럭의 여러 줄 — 앞에서부터 나눔 */
+    var out = [];
+    var pos = 0;
+    var q, n;
+    for (i = 0; i < mine.pool.length; i++) {
+      q = Number(mine.pool[i].qty);
+      n = Math.min(pos + q, before + units[at]) - Math.max(pos, before);
+      pos += q;
+      if (n > 0) out.push(Object.assign({}, mine.pool[i], { qty: n }));
+    }
+    return { entries: out, units: units[at], unsure: false };
   }
 
   /** 직납 피벗 셀 값 — 줄별 RCRT 몫(slaUnits) 합계. 몫을 모르는 줄은 하차 미진열 */
@@ -12167,7 +12275,7 @@
         return { ok: false, login: !!(res && res.login), entries: slaEntries };
       }
       q = directDrillSkuQtyAtLoc(res, slaEntries[i]);
-      if (q > 0) out.push({ loc: slaEntries[i].loc, qty: q });
+      if (q > 0) out.push({ loc: slaEntries[i].loc, qty: q, createdMaxMs: slaEntries[i].createdMaxMs });
     }
     return { ok: true, login: false, entries: out };
   }
@@ -12178,6 +12286,23 @@
     td.title = tip;
     if (unitsTd) {
       unitsTd.classList.add("yna4-sla-pivot-drill-loc--failed");
+      unitsTd.title = tip;
+    }
+  }
+
+  /** 같은 SKU 가 여러 트럭 — 어느 트럭 RCRT 인지 모름: RCRT 는 전부, 유닛은 이 트럭 몫 */
+  function markDirectDrillUnsure(td, unitsTd, units) {
+    var tip =
+      "같은 상품이 여러 트럭으로 왔습니다. 어느 RCRT가 이 트럭 물량인지 알 수 없어 모두 표시합니다.\n" +
+      "유닛은 이 트럭 몫입니다.";
+    var note = document.createElement("span");
+    note.className = "yna4-sla-pivot-drill-loc-line";
+    note.textContent = "확인 필요";
+    note.style.cssText = "color:#b45309;font-weight:700";
+    td.appendChild(note);
+    td.title = tip + "\n\n" + (td.title || "");
+    if (unitsTd) {
+      fillDirectDrillUnitsCell(unitsTd, [{ qty: units }]);
       unitsTd.title = tip;
     }
   }
@@ -12234,7 +12359,8 @@
           ? tr.children[DIRECT_DRILL_UNITS_COL]
           : null;
       function paint(entries) {
-        entries = directShareEntries(itemLines[mi].shareRows, itemLines[mi].srcRow, entries);
+        var part = directShareForRow(itemLines[mi].shareRows, itemLines[mi].srcRow, entries);
+        entries = part.entries;
         fillDirectDrillLocationCell(
           td,
           entries.map(function (e) {
@@ -12242,9 +12368,8 @@
           })
         );
         if (unitsTd) fillDirectDrillUnitsCell(unitsTd, entries);
-        return entries.reduce(function (sum, e) {
-          return sum + (Number(e.qty) || 0);
-        }, 0);
+        if (part.unsure) markDirectDrillUnsure(td, unitsTd, part.units);
+        return part.units;
       }
       function alive() {
         return tbody.isConnected;
