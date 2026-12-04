@@ -13049,7 +13049,7 @@
         slotLabel: nhDisplayHourLabel(lastH),
         uphNum: uphRounded == null ? Infinity : uphRounded,
         uphDisplay: uphRounded == null ? "—" : String(uphRounded),
-        cumAtLast: Math.round(running * 10) / 10,
+        cumAtLast: Math.round(running),
       };
     }
 
@@ -13094,21 +13094,21 @@
       for (hi = 0; hi < activeHours.length; hi++) {
         var h = activeHours[hi];
         var u = agg.unitByHour[h] || 0;
-        var m = agg.minByHour[h] || 0;
+        /* 진열량 = 그 시간대에 실제 진열한 수량 · 누적 반올림 값의 차이라 더하면 누적진열량과 같음 */
+        var prevCum = Math.round(runningCum);
         runningCum += u;
         var tr = document.createElement("tr");
         var tdNm = document.createElement("td");
         tdNm.textContent = String(dispName);
         var tdSlot = document.createElement("td");
         tdSlot.textContent = nhDisplayHourLabel(h);
-        var tdUph = document.createElement("td");
-        tdUph.textContent =
-          m > 0.0001 ? String(Math.round((u * 60) / m)) : "—";
+        var tdQty = document.createElement("td");
+        tdQty.textContent = String(Math.round(runningCum) - prevCum);
         var tdCum = document.createElement("td");
-        tdCum.textContent = String(Math.round(runningCum * 10) / 10);
+        tdCum.textContent = String(Math.round(runningCum));
         tr.appendChild(tdNm);
         tr.appendChild(tdSlot);
-        tr.appendChild(tdUph);
+        tr.appendChild(tdQty);
         tr.appendChild(tdCum);
         tb.appendChild(tr);
       }
